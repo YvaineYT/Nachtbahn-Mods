@@ -1,0 +1,17 @@
+{
+  "name": "Nachtbahn Hub Gloves",
+  "author": "Yvaine.",
+  "version": "1.0",
+  "about": "Nachtbahn Hub motorcycle gloves with matching sleeves.",
+  "picture": "picture.png",
+  "skins": [
+    {
+      "type": "gloves",
+      "file": "gloves.png"
+    },
+    {
+      "type": "hoodie",
+      "file": "hoodie.png"
+    }
+  ]
+}
