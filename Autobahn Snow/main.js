@@ -14,7 +14,10 @@ export default function (game, mod) {
     most:      { name: 'Most snow on the bike', slider: [5, 100, 1], value: 18, unit: '%' },
     least:     { name: 'Snow that always stays', slider: [0, 30, 1], value: 5, unit: '%' },
     white:     { name: 'How white', slider: [30, 100, 5], value: 80, unit: '%' },
-    info:      { name: 'Show info for bug reports', switch: true, value: false }
+    info:      { name: 'Show info for bug reports', switch: true, value: false },
+    spray:     { name: 'Snow spray behind vehicles', slider: [0, 2, 0.1], value: 1 },
+    plows:     { name: 'Snow plows, percent of traffic', slider: [0, 30, 1], value: 8 },
+    plowTurn:  { name: 'Turn the snow plow model (restart mod)', slider: [0, 270, 90], value: 0 }
   })
 
   let snowOn = Boolean(mod.load('snow_on', 1))
@@ -497,7 +500,7 @@ export default function (game, mod) {
     }
 
     function paintPart(part) {
-      if (!part.isMesh || part.isSkinnedMesh || part.isInstancedMesh) return
+      if (!part.isMesh || part.isSkinnedMesh || part.isInstancedMesh || part.userData.noSnow) return
       for (const m of [].concat(part.material)) paint(part, m)
     }
 
@@ -574,6 +577,214 @@ export default function (game, mod) {
   }
 
   const cleanBikeSnow = addBikeSnow()
+
+  // ============= SNOW SPRAY BEHIND OTHER VEHICLES (added part) =============
+  function addSnowSpray() {
+    const THREE = game.three
+    const time = { value: 0 }
+
+    const vertexShader = `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        #include <logdepthbuf_vertex>
+      }`
+
+    const fragmentShader = `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
+      uniform float time, strength, seed, pale;
+      varying vec2 vUv;
+      float h(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float n(vec2 p) {
+        vec2 i = floor(p), f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(h(i), h(i + vec2(1, 0)), f.x), mix(h(i + vec2(0, 1)), h(i + 1.0), f.x), f.y);
+      }
+      void main() {
+        #include <logdepthbuf_fragment>
+        vec2 p = mat2(0.8, -0.6, 0.6, 0.8) * (vUv * vec2(5.0, 3.5)) + seed;
+        float cloud = n(p + vec2(time * 3.0, -time * 1.7)) * 0.65 + n(p * 3.1 - vec2(time * 5.0, time * 2.0)) * 0.35;
+        float shape = smoothstep(1.0, 0.2, length((vUv - vec2(0.5, 0.35)) * vec2(2.0, 1.55))) * smoothstep(0.0, 0.12, vUv.y);
+        float grain = step(0.86, n(vUv * 90.0 + vec2(time * 11.0, time * 7.0) + seed));   // single flakes
+        float a = shape * min(1.0, smoothstep(0.1, 0.95, cloud) + grain * 0.5) * strength;
+        gl_FragColor = vec4(vec3(0.78, 0.83, 0.92) * pale, a);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`
+
+    const sheet = new THREE.PlaneGeometry(1, 1)
+    const sprays = []
+    for (let i = 0; i < 12; i++) {
+      const uniforms = { time, strength: { value: 0 }, pale: { value: 1 }, seed: { value: Math.random() * 50 } }
+      const material = new THREE.ShaderMaterial({ uniforms, vertexShader, fragmentShader, transparent: true, depthWrite: false, side: THREE.DoubleSide })
+      const group = new THREE.Group()
+      const sheets = []
+      for (let k = 0; k < 4; k++) {
+        const mesh = new THREE.Mesh(sheet, material)
+        mesh.frustumCulled = false
+        mesh.userData.noSnow = true
+        group.add(mesh)
+        sheets.push(mesh)
+      }
+      sprays.push({ uniforms, sheets, on: game.road.put(group, { way: 0, side: 0, height: 0 }) })
+    }
+
+    // white veil while you ride inside a cloud
+    const veil = document.createElement('div')
+    veil.style.cssText = 'position:fixed;inset:0;pointer-events:none;background:rgb(225,233,245);opacity:0'
+    layer.prepend(veil)
+
+    let splatDue = 0
+
+    game.on('before', dt => {
+      time.value += Math.min(dt, 0.05)
+      const here = game.bike.way
+      const list = []
+      if (snowOn && set.spray > 0) {
+        for (const car of game.traffic.cars) list.push([car, 1])
+        for (const car of game.traffic.oncoming) list.push([car, -1])
+      }
+      const near = list.filter(([c]) => c.s - here > -15 && c.s - here < 220).sort((a, b) => a[0].s - b[0].s)
+      let inSpray = 0
+
+      for (let i = 0; i < sprays.length; i++) {
+        const s = sprays[i]
+        if (i >= near.length) { s.on.shown = false; continue }
+        const [car, dir] = near[i]
+        const big = car.hw * 2 * (car.hl > 4 ? 1.35 : 1)
+        const long = 4 + Math.min(16, Math.abs(car.v) * 0.3)
+        s.on.shown = true
+        s.on.way = car.s - dir * car.hl
+        s.on.side = car.u
+        const thrown = car.kind === 'snowplow' ? 0.8 : Math.min(0.6, Math.abs(car.v) / 55)
+        s.uniforms.strength.value = Math.min(0.9, set.spray * thrown)
+        s.uniforms.pale.value = game.world.time === 'night' ? 0.45 : 1
+        s.sheets.forEach((m, k) => {
+          const back = (k + 0.3) / 4
+          const height = 0.8 + back * 1.6 + (car.hl > 4 ? 0.8 : 0)
+          m.position.set(0, height / 2, dir * back * long)
+          m.scale.set(big * (1 + back * 0.9), height, 1)
+        })
+        const gap = (car.s - here) * dir - car.hl
+        if (dir > 0 && gap > 0 && gap < long * 2 && Math.abs(car.u - game.bike.side) < 3) {
+          inSpray = Math.max(inSpray, 1 - gap / (long * 2))
+        }
+      }
+
+      if (!game.riding) inSpray = 0
+      veil.style.opacity = String(Math.min(0.25, inSpray * 0.18 * set.spray).toFixed(3))
+      // more snow hits the visor inside the cloud (uses your splats)
+      splatDue += Math.min(dt, 0.05) * inSpray * 18 * set.spray
+      while (splatDue >= 1) {
+        splatDue -= 1
+        spawnSplat(game.bike.kmh, getTuckFactor(), 1)
+      }
+    })
+  }
+
+  addSnowSpray()
+
+  // ================= SNOW PLOWS IN THE TRAFFIC (added part) =================
+  function addSnowPlows() {
+    const THREE = game.three
+    const time = { value: 0 }
+    const model = new THREE.Group()
+
+    const paint = (color, more) => new THREE.MeshStandardMaterial({ color, roughness: 0.7, ...more })
+    const orange = paint('#e8690b'), dark = paint('#17191c'), glass = paint('#243040', { roughness: 0.15 })
+    const steel = paint('#8c9299', { metalness: 0.5, roughness: 0.45 }), white = paint('#e9eef5')
+    const lamp = color => paint(color, { emissive: color, emissiveIntensity: 1.5 })
+    const headlight = lamp('#fff2d0'), taillight = lamp('#c0120c')
+
+    function part(geometry, material, x, y, z) {
+      const mesh = new THREE.Mesh(geometry, material)
+      mesh.position.set(x, y, z)
+      mesh.userData.noSnow = true
+      model.add(mesh)
+      return mesh
+    }
+    const box = (w, h, l, material, x, y, z) => part(new THREE.BoxGeometry(w, h, l), material, x, y, z)
+
+    // The front looks along +z. About 9 m long, the ground is at height 0.
+    box(2.1, 0.35, 7.2, dark, 0, 0.9, -0.6)                // frame
+    box(2.5, 1.7, 2.1, orange, 0, 1.95, 1.9)               // cab
+    box(2.3, 0.75, 0.06, glass, 0, 2.35, 2.97)             // windscreen
+    box(2.54, 0.65, 1.1, glass, 0, 2.35, 2.1)              // side windows
+    box(2.55, 1.25, 4.4, orange, 0, 1.75, -2.0)            // salt box
+    box(2.3, 0.35, 4.1, white, 0, 2.52, -2.0)              // salt and snow on top
+    box(0.7, 0.35, 0.5, steel, 0, 0.85, -4.4)              // salt spreader
+    for (const x of [-1.05, 1.05]) {
+      box(0.35, 0.18, 0.06, headlight, x * 0.85, 1.35, 2.98)
+      box(0.3, 0.18, 0.06, taillight, x, 1.25, -4.22)
+      for (const z of [2.0, -1.7, -3.1]) {
+        const wheel = part(new THREE.CylinderGeometry(0.55, 0.55, 0.45, 16), dark, x, 0.55, z)
+        wheel.rotation.z = Math.PI / 2
+      }
+    }
+    // red and white warning stripes on the back
+    for (let i = 0; i < 6; i++) box(0.4, 0.5, 0.05, i % 2 ? white : taillight, -1 + i * 0.4, 1.75, -4.23)
+
+    // the blade, turned so that the snow goes to the right side
+    const blade = new THREE.Group()
+    blade.position.set(0, 0, 4.0)
+    blade.rotation.y = -0.38
+    model.add(blade)
+    for (const [material, w, h, l, y, z] of [[orange, 3.3, 1.0, 0.14, 0.75, 0], [steel, 3.35, 0.16, 0.2, 0.18, 0.04], [white, 3.3, 0.16, 0.5, 1.22, -0.1]]) {
+      blade.add(box(w, h, l, material, 0, y, z))
+    }
+    box(0.25, 0.25, 1.0, dark, 0, 0.75, 3.4)               // blade arm
+
+    // two flashing orange beacons (own shader, so they can blink)
+    for (const [x, shift] of [[-0.85, 0], [0.85, 0.5]]) {
+      const material = new THREE.ShaderMaterial({
+        uniforms: { time, shift: { value: shift } },
+        vertexShader: `
+          #include <common>
+          #include <logdepthbuf_pars_vertex>
+          void main() {
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            #include <logdepthbuf_vertex>
+          }`,
+        fragmentShader: `
+          #include <logdepthbuf_pars_fragment>
+          uniform float time, shift;
+          void main() {
+            #include <logdepthbuf_fragment>
+            float t = fract(time * 1.6 + shift);
+            float on = step(t, 0.12) + step(0.2, t) * step(t, 0.32);
+            gl_FragColor = vec4(mix(vec3(0.25, 0.09, 0.0), vec3(4.0, 1.7, 0.1), on), 1.0);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+          }`
+      })
+      box(0.34, 0.22, 0.34, material, x, 2.92, 1.9)
+    }
+
+    // Your model snow_plow.glb (next to main.js) is used.
+    // If it cannot be loaded, the simple truck built above drives instead.
+    let plow = null
+    const add = (file, turn) => Promise.resolve(game.add.vehicle({
+      name: 'snowplow', model: file, length: 9, turn, share: set.plows, speed: [40, 60]
+    }))
+    add('snow_plow.glb', set.plowTurn)
+      .catch(e => {
+        game.screen.say('snow_plow.glb did not load: ' + e.message, 6)
+        return add(model, 0)
+      })
+      .then(v => { plow = v })
+      .catch(e => game.screen.say('Snow plow failed: ' + e.message, 6))
+
+    game.on('before', dt => {
+      time.value += Math.min(dt, 0.05)
+      if (plow) plow.share = snowOn ? set.plows : 0     // no snow, no plows
+    })
+  }
+
+  addSnowPlows()
 
   mod.onOff(() => {
     cleanBikeSnow()
