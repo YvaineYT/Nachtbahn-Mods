@@ -1,7 +1,7 @@
 {
   "name": "Autobahn Snow",
   "author": "Yvaine",
-  "version": "3.0",
+  "version": "3.2",
   "about": "Toggles snow and grip with keybinds, adds a top-right keybind HUD with its own toggle key, and combines flakes, bike snow, and visor snow.",
   "picture": "Logo.png"
 }
